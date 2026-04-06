@@ -48,10 +48,36 @@ struct Envelope {
     source_number: Option<String>,
     #[serde(rename = "dataMessage", default)]
     data_message: Option<DataMessage>,
+    #[serde(rename = "syncMessage", default)]
+    sync_message: Option<SyncMessage>,
     #[serde(rename = "storyMessage", default)]
     story_message: Option<serde_json::Value>,
     #[serde(default)]
     timestamp: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SyncMessage {
+    #[serde(rename = "sentMessage", default)]
+    sent_message: Option<SentMessage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SentMessage {
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    timestamp: Option<u64>,
+    #[serde(rename = "groupInfo", default)]
+    group_info: Option<GroupInfo>,
+    #[serde(default)]
+    destination: Option<String>,
+    #[serde(rename = "destinationNumber", default)]
+    destination_number: Option<String>,
+    #[serde(rename = "destinationUuid", default)]
+    destination_uuid: Option<String>,
+    #[serde(default)]
+    attachments: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -154,14 +180,19 @@ impl SignalChannel {
     /// If no `group_id` is configured (None), all DMs and groups are accepted.
     /// Use "dm" to filter DMs only.
     fn matches_group(&self, data_msg: &DataMessage) -> bool {
+        self.matches_group_id(
+            data_msg
+                .group_info
+                .as_ref()
+                .and_then(|g| g.group_id.as_deref()),
+        )
+    }
+
+    fn matches_group_id(&self, message_group_id: Option<&str>) -> bool {
         let Some(ref expected) = self.group_id else {
             return true;
         };
-        match data_msg
-            .group_info
-            .as_ref()
-            .and_then(|g| g.group_id.as_deref())
-        {
+        match message_group_id {
             Some(gid) => gid == expected.as_str(),
             None => expected.eq_ignore_ascii_case("dm"),
         }
@@ -169,14 +200,20 @@ impl SignalChannel {
 
     /// Determine the send target: group id or the sender's number.
     fn reply_target(&self, data_msg: &DataMessage, sender: &str) -> String {
-        if let Some(group_id) = data_msg
-            .group_info
-            .as_ref()
-            .and_then(|g| g.group_id.as_deref())
-        {
+        self.reply_target_from_group_id(
+            data_msg
+                .group_info
+                .as_ref()
+                .and_then(|g| g.group_id.as_deref()),
+            sender,
+        )
+    }
+
+    fn reply_target_from_group_id(&self, group_id: Option<&str>, fallback: &str) -> String {
+        if let Some(group_id) = group_id {
             format!("{GROUP_TARGET_PREFIX}{group_id}")
         } else {
-            sender.to_string()
+            fallback.to_string()
         }
     }
 
@@ -235,30 +272,86 @@ impl SignalChannel {
             return None;
         }
 
-        let data_msg = envelope.data_message.as_ref()?;
+        // Normal incoming messages
+        if let Some(data_msg) = envelope.data_message.as_ref() {
+            if self.ignore_attachments {
+                let has_attachments = data_msg.attachments.as_ref().is_some_and(|a| !a.is_empty());
+                if has_attachments && data_msg.message.is_none() {
+                    return None;
+                }
+            }
 
-        // Skip attachment-only messages when configured
+            let text = data_msg.message.as_deref().filter(|t| !t.is_empty())?;
+            let sender = Self::sender(envelope)?;
+
+            if !self.is_sender_allowed(&sender) {
+                return None;
+            }
+
+            if !self.matches_group(data_msg) {
+                return None;
+            }
+
+            let target = self.reply_target(data_msg, &sender);
+            let timestamp = data_msg
+                .timestamp
+                .or(envelope.timestamp)
+                .unwrap_or_else(|| {
+                    u64::try_from(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis(),
+                    )
+                    .unwrap_or(u64::MAX)
+                });
+
+            return Some(ChannelMessage {
+                id: format!("sig_{timestamp}"),
+                sender,
+                reply_target: target,
+                content: text.to_string(),
+                channel: "signal".to_string(),
+                timestamp: timestamp / 1000, // millis → secs
+                thread_ts: None,
+                interruption_scope_id: None,
+                attachments: vec![],
+            });
+        }
+
+        // Self-sent messages often arrive as syncMessage.sentMessage
+        let sent_msg = envelope.sync_message.as_ref()?.sent_message.as_ref()?;
+
         if self.ignore_attachments {
-            let has_attachments = data_msg.attachments.as_ref().is_some_and(|a| !a.is_empty());
-            if has_attachments && data_msg.message.is_none() {
+            let has_attachments = sent_msg.attachments.as_ref().is_some_and(|a| !a.is_empty());
+            if has_attachments && sent_msg.message.is_none() {
                 return None;
             }
         }
 
-        let text = data_msg.message.as_deref().filter(|t| !t.is_empty())?;
-        let sender = Self::sender(envelope)?;
-
+        let text = sent_msg.message.as_deref().filter(|t| !t.is_empty())?;
+        let sender = Self::sender(envelope).unwrap_or_else(|| self.account.clone());
         if !self.is_sender_allowed(&sender) {
             return None;
         }
 
-        if !self.matches_group(data_msg) {
+        let group_id = sent_msg
+            .group_info
+            .as_ref()
+            .and_then(|g| g.group_id.as_deref());
+        if !self.matches_group_id(group_id) {
             return None;
         }
 
-        let target = self.reply_target(data_msg, &sender);
+        let dm_target = sent_msg
+            .destination_number
+            .as_deref()
+            .or(sent_msg.destination.as_deref())
+            .or(sent_msg.destination_uuid.as_deref())
+            .unwrap_or(self.account.as_str());
+        let target = self.reply_target_from_group_id(group_id, dm_target);
 
-        let timestamp = data_msg
+        let timestamp = sent_msg
             .timestamp
             .or(envelope.timestamp)
             .unwrap_or_else(|| {
@@ -273,7 +366,7 @@ impl SignalChannel {
 
         Some(ChannelMessage {
             id: format!("sig_{timestamp}"),
-            sender: sender.clone(),
+            sender,
             reply_target: target,
             content: text.to_string(),
             channel: "signal".to_string(),
@@ -499,6 +592,7 @@ mod tests {
                 group_info: None,
                 attachments: None,
             }),
+            sync_message: None,
             story_message: None,
             timestamp: Some(1_700_000_000_000),
         }
@@ -716,6 +810,7 @@ mod tests {
             source: Some("uuid-123".to_string()),
             source_number: Some("+1111111111".to_string()),
             data_message: None,
+            sync_message: None,
             story_message: None,
             timestamp: Some(1000),
         };
@@ -728,6 +823,7 @@ mod tests {
             source: Some("uuid-123".to_string()),
             source_number: None,
             data_message: None,
+            sync_message: None,
             story_message: None,
             timestamp: Some(1000),
         };
@@ -754,6 +850,7 @@ mod tests {
                 group_info: None,
                 attachments: None,
             }),
+            sync_message: None,
             story_message: None,
             timestamp: Some(1_700_000_000_000),
         };
@@ -789,6 +886,7 @@ mod tests {
                 }),
                 attachments: None,
             }),
+            sync_message: None,
             story_message: None,
             timestamp: Some(1_700_000_000_000),
         };
@@ -807,6 +905,7 @@ mod tests {
             source: None,
             source_number: None,
             data_message: None,
+            sync_message: None,
             story_message: None,
             timestamp: None,
         };
@@ -864,6 +963,7 @@ mod tests {
                 group_info: None,
                 attachments: Some(vec![serde_json::json!({"contentType": "image/png"})]),
             }),
+            sync_message: None,
             story_message: None,
             timestamp: Some(1_700_000_000_000),
         };
@@ -913,12 +1013,89 @@ mod tests {
     }
 
     #[test]
+    fn process_envelope_sync_sent_message_group() {
+        let account = "+15551234567";
+        let group_id = "testgroupbase64=";
+
+        let ch = SignalChannel::new(
+            "http://127.0.0.1:8686".to_string(),
+            account.to_string(),
+            None,
+            vec!["*".to_string()],
+            false,
+            false,
+        );
+
+        let json = format!(
+            r#"{{
+            "envelope": {{
+                "sourceNumber": "{account}",
+                "timestamp": 1775465519169,
+                "syncMessage": {{
+                    "sentMessage": {{
+                        "timestamp": 1775465519169,
+                        "message": "Hi",
+                        "groupInfo": {{
+                            "groupId": "{group_id}"
+                        }}
+                    }}
+                }}
+            }}
+        }}"#
+        );
+
+        let sse: SseEnvelope = serde_json::from_str(&json).unwrap();
+        let msg = ch.process_envelope(&sse.envelope.unwrap()).unwrap();
+
+        assert_eq!(msg.sender, account);
+        assert_eq!(msg.content, "Hi");
+        assert_eq!(msg.reply_target, format!("group:{group_id}"));
+    }
+
+    #[test]
+    fn process_envelope_sync_sent_message_note_to_self() {
+        let account = "+15551234567";
+
+        let ch = SignalChannel::new(
+            "http://127.0.0.1:8686".to_string(),
+            account.to_string(),
+            None,
+            vec!["*".to_string()],
+            false,
+            false,
+        );
+
+        let json = format!(
+            r#"{{
+            "envelope": {{
+                "sourceNumber": "{account}",
+                "timestamp": 1775465300337,
+                "syncMessage": {{
+                    "sentMessage": {{
+                        "timestamp": 1775465300337,
+                        "message": "hello self"
+                    }}
+                }}
+            }}
+        }}"#
+        );
+
+        let sse: SseEnvelope = serde_json::from_str(&json).unwrap();
+        let msg = ch.process_envelope(&sse.envelope.unwrap()).unwrap();
+
+        assert_eq!(msg.sender, account);
+        assert_eq!(msg.content, "hello self");
+        assert_eq!(msg.reply_target, account);
+    }
+
+    #[test]
     fn envelope_defaults() {
         let json = r#"{}"#;
         let env: Envelope = serde_json::from_str(json).unwrap();
         assert!(env.source.is_none());
         assert!(env.source_number.is_none());
         assert!(env.data_message.is_none());
+        assert!(env.sync_message.is_none());
         assert!(env.story_message.is_none());
         assert!(env.timestamp.is_none());
     }
